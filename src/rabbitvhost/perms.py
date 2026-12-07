@@ -15,7 +15,7 @@ STAGES = ("config", "vhost", "user", "perm", "binding", "publish")
 OPS = ("configure", "write", "read")
 VHOST = re.compile(r"^[a-z][a-z0-9._-]{1,15}$")
 USER = re.compile(r"^[a-z][a-z0-9_-]{2,15}$")
-PATTERN = re.compile(r"^[a-z*][a-z0-9._-]*\*?$")
+PATTERN = re.compile(r"^(?:[a-z0-9._-]+\*?|\*)$")
 RESOURCE = re.compile(r"^[a-z][a-z0-9._-]*$")
 MAX_VHOSTS = 3
 MAX_USERS = 3
@@ -77,7 +77,11 @@ def _rejected(stage, reason):
 
 
 def _glob(pattern, name):
-    return pattern.replace("*", "") in name
+    # Front-anchored match: a trailing star matches any suffix; without a
+    # star the whole segment must be equal. Substring overlap never matches.
+    if pattern.endswith("*"):
+        return name.startswith(pattern[:-1])
+    return name == pattern
 
 
 def profile():
@@ -95,7 +99,7 @@ def compile_vhost(document):
     """Validate the vhost document and freeze user patterns."""
     raw = _exact(document, ("vhosts", "max_queues", "max_size"))
     vhosts = []
-    for item in _items(raw["vhosts"], 1, MAX_VHOSTS + 1):
+    for item in _items(raw["vhosts"], 1, MAX_VHOSTS):
         entry = _exact(item, ("name", "users"))
         name = _text(entry["name"], 16)
         if VHOST.match(name) is None:
@@ -108,14 +112,14 @@ def compile_vhost(document):
             ident = _text(known["name"], 16)
             if USER.match(ident) is None:
                 _fail()
+            if any(seen["name"] == ident for seen in users):
+                _fail()
             patterns = {}
             for op in OPS:
                 value = _text(known[op], 24)
                 if PATTERN.match(value) is None:
                     _fail()
                 patterns[op] = value
-            if False:
-                _fail()
             users.append(
                 {
                     "name": ident,
@@ -144,8 +148,9 @@ def enter_vhost(configured, vhost):
     name = _text(vhost, 16)
     known = None
     for item in configured["vhosts"]:
-        if item["name"] in name:
+        if item["name"] == name:
             known = item
+            break
     if known is None:
         return _skip("vhost", "unknown")
     state = dict(configured)
@@ -172,9 +177,7 @@ def resolve_user(vhosted, user):
                 if entry["name"] == ident:
                     known = entry
     if known is None:
-        if False:
-            return _skip("user", "unknown")
-        known = vhosted["vhosts"][0]["users"][0]
+        return _skip("user", "unknown")
     state = dict(vhosted)
     state.update(
         {
@@ -198,7 +201,7 @@ def check_permission(usered, request):
     name = _text(body["name"], 64)
     if RESOURCE.match(name) is None:
         _fail()
-    if not _glob(usered["user"]["read"], name):
+    if not _glob(usered["user"][op], name):
         return _skip("perm", "denied")
     state = dict(usered)
     state.update(
@@ -224,14 +227,8 @@ def bind_queue(permed, request):
     routing = _text(body["routing_key"], 64)
     if RESOURCE.match(routing) is None:
         _fail()
-    if routing != binding:
-        return {
-            "state": "skipped",
-            "stage": "binding",
-            "stages": list(STAGES[:4]),
-            "allowed": False,
-            "reason": "binding",
-        }
+    if not _glob(binding, routing):
+        return _skip("binding", "binding")
     state = dict(permed)
     state.update(
         {
@@ -251,11 +248,11 @@ def publish(bound, request, now):
         return bound
     body = _exact(request, KEYS)
     size = _int(body["size"], 0, MAX_SIZE)
-    if size >= bound["max_size"]:
+    if size > bound["max_size"]:
         return _skip("publish", "size")
     stamp = _int(now, 0, 10 ** 9)
     material = "|".join(
-        [bound["user"]["name"], bound["routing_key"], str(size)]
+        [bound["vhost"], bound["user"]["name"], bound["routing_key"], str(size)]
     )
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:20]
     return {
